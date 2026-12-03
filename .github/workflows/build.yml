@@ -33,9 +33,8 @@ jobs:
       - name: Build and test krunkit (macOS arm64)
         env:
           PREFIX: ${{ github.workspace }}/libkrun-prefix
-          DYLD_LIBRARY_PATH: ${{ github.workspace }}/libkrun-prefix/lib
         run: |
-          cargo test --release
+          RUSTFLAGS="-C link-arg=-Wl,-rpath,${PREFIX}/lib" cargo test --release
           cargo build --release
       - name: Package
         run: |
