@@ -11,18 +11,23 @@ permissions:
 jobs:
   build-macos:
     runs-on: [ self-hosted, macOS, ARM64 ]
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch RedlanceMinecraft/libkrun release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Ensure Rust toolchain
         run: |
-          export PATH="/opt/homebrew/bin:$PATH"
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo --version
+          rustc --version
+      - name: Fetch RedlanceMinecraft/libkrun release
+        run: |
           rm -rf libkrun-prefix
           mkdir -p libkrun-prefix
-          gh release download --repo RedlanceMinecraft/libkrun --pattern 'libkrun-macos-arm64.tar.gz' -D libkrun-prefix
+          curl -fSL -o libkrun-prefix/libkrun-macos-arm64.tar.gz \
+            https://github.com/RedlanceMinecraft/libkrun/releases/latest/download/libkrun-macos-arm64.tar.gz
           tar -xzf libkrun-prefix/libkrun-macos-arm64.tar.gz -C libkrun-prefix
           ls -la libkrun-prefix/lib
       - name: Build and test krunkit (macOS arm64)
@@ -30,7 +35,6 @@ jobs:
           PREFIX: ${{ github.workspace }}/libkrun-prefix
           DYLD_LIBRARY_PATH: ${{ github.workspace }}/libkrun-prefix/lib
         run: |
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
           cargo test --release
           cargo build --release
       - name: Package
@@ -49,25 +53,19 @@ jobs:
         with:
           name: krunkit-macos-arm64
           path: krunkit-macos-arm64.tar.gz
-      - if: startsWith(github.ref, 'refs/tags/v')
-        name: Create Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          export PATH="/opt/homebrew/bin:$PATH"
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" krunkit-macos-arm64.tar.gz --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" krunkit-macos-arm64.tar.gz \
-              --title "$GITHUB_REF_NAME" --generate-notes
-          fi
 
-  tap:
+  release-and-tap:
     needs: build-macos
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Bump Formula/krunkit.rb
+      - uses: actions/download-artifact@v4
+        with:
+          name: krunkit-macos-arm64
+          path: .
+      - name: Publish Release & Bump Formula/krunkit.rb
         env:
           GH_TOKEN: ${{ github.token }}
           TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
@@ -75,7 +73,13 @@ jobs:
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
           ver="${tag#v}"
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern krunkit-macos-arm64.tar.gz
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" krunkit-macos-arm64.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" krunkit-macos-arm64.tar.gz --repo "$GITHUB_REPOSITORY" \
+              --title "$tag" --generate-notes
+          fi
+
           sha=$(shasum -a 256 krunkit-macos-arm64.tar.gz | awk '{print $1}')
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/krunkit-macos-arm64.tar.gz"
 
