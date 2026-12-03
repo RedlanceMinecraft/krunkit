@@ -1,0 +1,88 @@
+name: Build Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch RedlanceMinecraft/libkrun release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p libkrun-prefix
+          gh release download --repo RedlanceMinecraft/libkrun --pattern 'libkrun-macos-arm64.tar.gz' -D libkrun-prefix
+          tar -xzf libkrun-prefix/libkrun-macos-arm64.tar.gz -C libkrun-prefix
+          ls -la libkrun-prefix/lib
+      - name: Build and test krunkit (macOS arm64)
+        env:
+          PREFIX: ${{ github.workspace }}/libkrun-prefix
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/libkrun-prefix/lib
+        run: |
+          cargo test --release
+          cargo build --release
+      - name: Package
+        run: |
+          mkdir -p dist/bin dist/share/krunkit
+          cp target/release/krunkit dist/bin/krunkit
+          install_name_tool -change libkrun.1.dylib @rpath/libkrun.1.dylib dist/bin/krunkit || true
+          codesign --entitlements krunkit.entitlements --force -s - dist/bin/krunkit
+          cp edk2/KRUN_EFI.silent.fd dist/share/krunkit/KRUN_EFI.silent.fd
+          cp krunkit.entitlements dist/share/krunkit/krunkit.entitlements
+          otool -L dist/bin/krunkit
+          tar -czf krunkit-macos-arm64.tar.gz -C dist bin share
+          shasum -a 256 krunkit-macos-arm64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krunkit-macos-arm64
+          path: krunkit-macos-arm64.tar.gz
+      - if: startsWith(github.ref, 'refs/tags/v')
+        name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" krunkit-macos-arm64.tar.gz \
+            --title "$GITHUB_REF_NAME" --generate-notes
+
+  tap:
+    needs: build-macos
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bump Formula/krunkit.rb
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          ver="${tag#v}"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern krunkit-macos-arm64.tar.gz
+          sha=$(shasum -a 256 krunkit-macos-arm64.tar.gz | awk '{print $1}')
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/krunkit-macos-arm64.tar.gz"
+
+          key=$(mktemp)
+          chmod 600 "$key"
+          printf '%s\n' "$TAP_DEPLOY_KEY" > "$key"
+          trap 'rm -f "$key"' EXIT
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+          git clone -q --depth 1 git@github.com:RedlanceMinecraft/homebrew-tap.git tap
+          perl -pi -e "s|^  url \".*\"|  url \"$url\"|; s|^  version \".*\"|  version \"$ver\"|; s|^  sha256 \".*\"|  sha256 \"$sha\"|" tap/Formula/krunkit.rb
+          if ! git -C tap diff --quiet; then
+            git -C tap -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -qam "krunkit $ver"
+            for _ in 1 2 3 4 5; do
+              git -C tap pull --rebase -q && git -C tap push -q && break
+              sleep 3
+            done
+          fi
