@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-15
+    runs-on: [ self-hosted, macOS, ARM64 ]
     permissions:
       contents: write
     steps:
@@ -19,6 +19,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          export PATH="/opt/homebrew/bin:$PATH"
+          rm -rf libkrun-prefix
           mkdir -p libkrun-prefix
           gh release download --repo RedlanceMinecraft/libkrun --pattern 'libkrun-macos-arm64.tar.gz' -D libkrun-prefix
           tar -xzf libkrun-prefix/libkrun-macos-arm64.tar.gz -C libkrun-prefix
@@ -28,10 +30,12 @@ jobs:
           PREFIX: ${{ github.workspace }}/libkrun-prefix
           DYLD_LIBRARY_PATH: ${{ github.workspace }}/libkrun-prefix/lib
         run: |
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
           cargo test --release
           cargo build --release
       - name: Package
         run: |
+          rm -rf dist krunkit-macos-arm64.tar.gz
           mkdir -p dist/bin dist/share/krunkit
           cp target/release/krunkit dist/bin/krunkit
           install_name_tool -change libkrun.1.dylib @rpath/libkrun.1.dylib dist/bin/krunkit || true
@@ -50,8 +54,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" krunkit-macos-arm64.tar.gz \
-            --title "$GITHUB_REF_NAME" --generate-notes
+          export PATH="/opt/homebrew/bin:$PATH"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" krunkit-macos-arm64.tar.gz --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" krunkit-macos-arm64.tar.gz \
+              --title "$GITHUB_REF_NAME" --generate-notes
+          fi
 
   tap:
     needs: build-macos
