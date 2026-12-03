@@ -9,6 +9,7 @@ use crate::{
 
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::{convert::TryFrom, ptr, thread};
 use std::{
     ffi::{c_char, CString},
@@ -16,6 +17,7 @@ use std::{
     io,
 };
 
+use crate::cmdline::FreePageReportingMode;
 use crate::timesync::timesync_listener;
 use crate::virtio::{VsockAction, VsockConfig};
 use anyhow::{anyhow, Context};
@@ -36,6 +38,91 @@ extern "C" {
 
 const VIRGLRENDERER_VENUS: u32 = 1 << 6;
 const VIRGLRENDERER_NO_VIRGL: u32 = 1 << 7;
+
+const KRUN_FREE_PAGE_REPORTING_MODE_DEFAULT: u32 = 0;
+const KRUN_FREE_PAGE_REPORTING_MODE_REPLACE: u32 = 1;
+
+static SHUTDOWN_FD: AtomicI32 = AtomicI32::new(-1);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(sig: libc::c_int) {
+    if SHUTDOWN_REQUESTED.swap(true, Ordering::SeqCst) {
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+        return;
+    }
+    let fd = SHUTDOWN_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let val: u64 = 1;
+        unsafe {
+            let _ = libc::write(
+                fd,
+                &val as *const u64 as *const libc::c_void,
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
+}
+
+fn install_shutdown_signal_handlers(shutdown_fd: RawFd) {
+    SHUTDOWN_FD.store(shutdown_fd, Ordering::SeqCst);
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        if libc::sigaction(libc::SIGTERM, &sa, ptr::null_mut()) != 0 {
+            log::warn!("failed to install SIGTERM handler");
+        }
+        if libc::sigaction(libc::SIGINT, &sa, ptr::null_mut()) != 0 {
+            log::warn!("failed to install SIGINT handler");
+        }
+    }
+}
+
+fn set_balloon_free_page_reporting_mode(
+    ctx_id: u32,
+    mode: FreePageReportingMode,
+    explicit: bool,
+) -> Result<(), anyhow::Error> {
+    let mode_val = match mode {
+        FreePageReportingMode::Default => KRUN_FREE_PAGE_REPORTING_MODE_DEFAULT,
+        FreePageReportingMode::Replace => KRUN_FREE_PAGE_REPORTING_MODE_REPLACE,
+    };
+
+    let sym_name = CString::new("krun_set_balloon_free_page_reporting_mode").unwrap();
+    let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, sym_name.as_ptr()) };
+    if sym.is_null() {
+        if explicit && mode == FreePageReportingMode::Replace {
+            return Err(anyhow!(
+                "installed libkrun does not export krun_set_balloon_free_page_reporting_mode"
+            ));
+        }
+        log::debug!(
+            "libkrun does not export krun_set_balloon_free_page_reporting_mode; keeping default"
+        );
+        return Ok(());
+    }
+
+    type SetFprFn = unsafe extern "C" fn(u32, u32) -> i32;
+    let set_fpr: SetFprFn = unsafe { std::mem::transmute(sym) };
+    let ret = unsafe { set_fpr(ctx_id, mode_val) };
+    if ret < 0 {
+        if explicit {
+            return Err(anyhow!(
+                "unable to set balloon free page reporting mode ({mode:?}): {ret}"
+            ));
+        }
+        log::warn!("unable to set balloon free page reporting mode ({mode:?}): {ret}");
+    } else {
+        log::info!("balloon free page reporting mode set to {mode:?}");
+    }
+    Ok(())
+}
 
 /// The logging library will attempt to use escape sequences for things such as color if the target
 /// supports it. However, if the target does not support these escape sequences, the library will
@@ -170,6 +257,19 @@ impl TryFrom<Args> for KrunContext {
             return Err(anyhow!("unable to set krun vCPU/RAM configuration"));
         }
 
+        let explicit_fpr = args.free_page_reporting.is_some();
+        let fpr_mode = args.free_page_reporting.unwrap_or({
+            #[cfg(target_os = "macos")]
+            {
+                FreePageReportingMode::Replace
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                FreePageReportingMode::Default
+            }
+        });
+        set_balloon_free_page_reporting_mode(id, fpr_mode, explicit_fpr)?;
+
         // Temporarily enable GPU by default
         let virgl_flags = VIRGLRENDERER_VENUS | VIRGLRENDERER_NO_VIRGL;
         let sys = sysinfo::System::new_all();
@@ -226,7 +326,15 @@ impl KrunContext {
 
         // Only spawn a listener thread if the user specified unix:// or tcp://
         if uri.as_ref().is_some_and(|u| *u != RestfulUri::None) {
+            let signal_fd = unsafe { libc::dup(shutdown_eventfd) };
+            if signal_fd >= 0 {
+                install_shutdown_signal_handlers(signal_fd);
+            } else {
+                log::warn!("failed to dup shutdown eventfd for signal handler");
+            }
             thread::spawn(move || status_listener(shutdown_eventfd, uri).unwrap());
+        } else {
+            install_shutdown_signal_handlers(shutdown_eventfd);
         }
 
         // If the user provides a pidfile path, wait until the last second before running the VM to

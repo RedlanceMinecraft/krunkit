@@ -10,7 +10,16 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+
+/// Mode used by virtio-balloon free page reporting on macOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum FreePageReportingMode {
+    /// Mark reported guest pages with madvise(MADV_FREE).
+    Default,
+    /// Unmap and replace 2 MiB reported blocks so macOS immediately reclaims physical RAM.
+    Replace,
+}
 
 /// Command line arguments to configure a krun VM.
 #[derive(Clone, Debug, Parser)]
@@ -68,6 +77,11 @@ pub struct Args {
     /// Vsock port for timesync
     #[arg(long = "timesync", value_parser = parse_timesync)]
     pub timesync: Option<u32>,
+
+    /// Free page reporting mode for virtio-balloon (default or replace).
+    /// Defaults to 'replace' on macOS so freed guest pages are returned to the host.
+    #[arg(long = "free-page-reporting", value_enum)]
+    pub free_page_reporting: Option<FreePageReportingMode>,
 }
 
 fn parse_timesync(s: &str) -> Result<u32, String> {
@@ -777,5 +791,70 @@ mod tests {
 
         assert_eq!(args.gui, true);
         assert_eq!(args.krun_log_level, Some(5));
+        assert_eq!(args.free_page_reporting, None);
+    }
+
+    #[test]
+    fn free_page_reporting_option() {
+        use super::*;
+
+        let args = Args::try_parse_from(["krunkit", "--cpus", "2", "--memory", "1024"]).unwrap();
+        assert_eq!(args.free_page_reporting, None);
+
+        let args = Args::try_parse_from([
+            "krunkit",
+            "--cpus",
+            "2",
+            "--memory",
+            "1024",
+            "--free-page-reporting",
+            "replace",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.free_page_reporting,
+            Some(FreePageReportingMode::Replace)
+        );
+
+        let args = Args::try_parse_from([
+            "krunkit",
+            "--cpus",
+            "2",
+            "--memory",
+            "1024",
+            "--free-page-reporting",
+            "default",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.free_page_reporting,
+            Some(FreePageReportingMode::Default)
+        );
+
+        assert!(Args::try_parse_from([
+            "krunkit",
+            "--cpus",
+            "2",
+            "--memory",
+            "1024",
+            "--free-page-reporting",
+            "invalid",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn virtio_fs_shm_size() {
+        use crate::virtio::FsConfig;
+        use std::str::FromStr;
+
+        let fs = FsConfig::from_str("sharedDir=/tmp/share,mountTag=share").unwrap();
+        assert_eq!(fs.shm_size, 0);
+
+        let fs = FsConfig::from_str("sharedDir=/tmp/share,mountTag=share,shmSize=256M").unwrap();
+        assert_eq!(fs.shm_size, 256 * 1024 * 1024);
+
+        let fs = FsConfig::from_str("sharedDir=/tmp/share,mountTag=share,shmSize=1G").unwrap();
+        assert_eq!(fs.shm_size, 1024 * 1024 * 1024);
     }
 }

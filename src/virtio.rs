@@ -663,6 +663,9 @@ pub struct FsConfig {
     /// Guest mount tag for shared directory.
     pub mount_tag: PathBuf,
 
+    /// Optional DAX shared-memory window size in bytes (0 = disabled).
+    pub shm_size: u64,
+
     pub permission_semantics: FsPermissions,
 }
 
@@ -686,6 +689,11 @@ impl FromStr for FsConfig {
             fs_config.permission_semantics = FsPermissions::from_str(p.as_str())?;
         }
 
+        if let Some(shm) = args.remove("shmSize") {
+            let mib = crate::cmdline::parse_memory(&shm).map_err(|e| anyhow!(e))?;
+            fs_config.shm_size = (mib as u64) * 1024 * 1024;
+        }
+
         check_unknown_args(args, "virtio-fs")?;
 
         Ok(fs_config)
@@ -702,7 +710,7 @@ impl KrunContextSet for FsConfig {
             id,
             mount_tag_cstr.as_ptr(),
             shared_dir_cstr.as_ptr(),
-            0,
+            self.shm_size,
             false,
             self.permission_semantics.clone() as u32,
         ) < 0
